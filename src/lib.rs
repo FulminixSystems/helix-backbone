@@ -5,7 +5,7 @@
 // =========================================================================
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::mpsc;
 use tokio::io;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_uint};
@@ -449,7 +449,25 @@ fn run_local_mac_check(hardware: &str, license: &str, vector: &[u8; 32]) -> bool
     hex_buf == clean_license.as_bytes()
 }
 
-// ---> ADD THE ZERO-COPY CONVERSION LOGIC DIRECTLY BELOW IT:
-pub unsafe fn process_zero_copy_stream(raw_buffer: &[u8]) -> &OptimizedHelixShard {
-    &*(raw_buffer.as_ptr() as *const OptimizedHelixShard)
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AlignedShardHeader {
+    pub start_marker: [u8; 4],
+    pub axis_id: u32,
+    pub secure_hash: u64,
+    pub payload_len: u32,
 }
+
+pub unsafe fn process_zero_copy_stream(raw_buffer: &[u8]) -> Option<AlignedShardHeader> {
+    if raw_buffer.len() < std::mem::size_of::<OptimizedHelixShard>() {
+        return None;
+    }
+    let ptr = raw_buffer.as_ptr() as *const OptimizedHelixShard;
+    Some(AlignedShardHeader {
+        start_marker: std::ptr::addr_of!((*ptr).start_marker).read_unaligned(),
+        axis_id: std::ptr::addr_of!((*ptr).axis_id).read_unaligned(),
+        secure_hash: std::ptr::addr_of!((*ptr).secure_hash).read_unaligned(),
+        payload_len: std::ptr::addr_of!((*ptr).payload_len).read_unaligned(),
+    })
+}
+
