@@ -411,8 +411,6 @@ pub extern "C" fn helix_engine_ignite_socket(
             println!("🚨 FFI Socket Ignition Failure: {}", e);
         }
     });
-
-    1 
 }
 
 #[no_mangle]
