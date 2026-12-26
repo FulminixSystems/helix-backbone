@@ -240,10 +240,11 @@ pub async fn run_complete_helix_sieve<R: io::AsyncReadExt + Unpin>(
                     // Attempt primary delivery down the RAM tracks
                      // LOCK-FREE ATOMIC ROUTING CHANNEL
                     // BOUNDED DASHMAP ATOMIC ROUTING CHANNEL
-                    let send_result = if let Some(lane_guard) = active_ram_lanes.get(&extracted_axis) {
-                        // EXPLICIT DEREFERENCE (*): Dereferences the DashMap Ref guard 
-                        // to grab direct, lock-free access to the underlying Crossbeam Sender channel
-                        let tx = *lane_guard; 
+					let send_result = if let Some(lane_guard) = active_ram_lanes.get(&extracted_axis) {
+                        // EXPLICIT CLONE: Clones the Crossbeam Sender handle out of the DashMap Ref guard
+                        // to grab direct, lock-free access without moving out of a borrowed reference
+                        let tx = lane_guard.clone();
+ 
                         
                         // try_send returns instantly with an error if the queue hits 65536 elements
                         match tx.try_send(particle.clone()) {
@@ -373,15 +374,12 @@ pub extern "C" fn helix_engine_create(
     };
 
     let engine = Arc::new(HelixVascularEngine::new());
-    let (tx, mut rx) = mpsc::channel::<ShardParticle>(1024);
-    
-    {
-        let mut lanes = runtime.block_on(engine.active_ram_lanes.write());
-        lanes.insert(1, tx);
-    }
+    let (tx, rx) = crossbeam_channel::bounded::<ShardParticle>(1024);
 
-    runtime.spawn(async move {
-        while let Some(particle) = rx.recv().await {
+    engine.active_ram_lanes.insert(1, tx);
+
+    runtime.spawn_blocking(move || {
+        while let Ok(particle) = rx.recv() {
             println!("💾 [C-FFI LAYER] Consumed particle payload: {} bytes", particle.payload.len());
         }
     });
