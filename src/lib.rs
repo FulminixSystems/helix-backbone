@@ -159,51 +159,15 @@ impl HelixVascularEngine {
                     let connected_client = server;
                     backoff_ms = 10; 
 
-                    server = match ServerOptions::new().create(&path) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            println!("🚨 Hot Instance Rotation Stutter. Cool-down: {}ms...", backoff_ms);
-                            tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)).await;
-                            backoff_ms = std::cmp::min(backoff_ms * 2, 1000);
-                            continue;
-                        }
+                    server = loop {
+                        if let Ok(next) = ServerOptions::new().create(&path) { break next; }
+                        tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(1000);
                     };
 
                     let active_lanes = Arc::clone(&active_lanes_clone);
                     let rom = Arc::clone(&rom_clone);
 
-                    // BLOCK 1 OPTIMIZATION: ZERO-CRASH ASYNC ISOLATION
-                    tokio::spawn(async move {
-                        use futures_util::FutureExt;
-                        
-                        // Wrap the primary sieve execution task in an UnwindSafe boundary layer
-                        let task_execution = std::panic::AssertUnwindSafe(
-                            run_complete_helix_sieve(connected_client, active_lanes, rom)
-                        ).catch_unwind();
-
-                        // If a malicious payload triggers a panic, catch it at the border and drop the socket cleanly
-                        if let Err(_) = task_execution.await {
-                            println!("🚨 [GATEWAY PROTECTION ENFORCED] Core Sieve processing thread suffered a critical crash. Isolated handle terminated safely.");
-                        }
-                    });
-                }
-            }
-            Ok::<_, io::Error>(())
-        });
-        Ok(())
-    }
-                    // 3. THE CRITICAL TOKIO CURE: Construct the NEXT server instance IMMEDIATELY
-                    // This guarantees the pipe path never drops to 0 instances in the Windows kernel registry
-                    server = match ServerOptions::new().create(&path) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            println!("🚨 Failed to rotate next pipe instance slot: {}", e);
-                            break; 
-                        }
-                    };
-
-                    let active_lanes = Arc::clone(&active_lanes_clone);
-                    let rom = Arc::clone(&rom_clone);
 
                     // 4. Pass the connected client to your high-speed processing sieve
                     tokio::spawn(async move {
