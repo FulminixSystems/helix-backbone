@@ -106,18 +106,11 @@ impl HelixVascularEngine {
                         let rom = Arc::clone(&rom_clone);
                         
                         // BLOCK 1 OPTIMIZATION: ZERO-CRASH ASYNC ISOLATION
-                        tokio::spawn(async move {
-                            use futures_util::FutureExt;
-                            
-                            let task_execution = std::panic::AssertUnwindSafe(
-                                run_complete_helix_sieve(rx_strand, active_lanes, rom)
-                            ).catch_unwind();
-
-                            if let Err(_) = task_execution.await {
-                                println!("🚨 [GATEWAY PROTECTION ENFORCED] Core Sieve processing thread suffered a critical crash. Isolated handle terminated safely.");
-                            }
+                               tokio::spawn(async move {
+                            let _ = run_complete_helix_sieve(rx_strand, active_lanes, rom).await;
                         });
                     }
+
                     Err(e) => {
                         println!("🚨 Linux File Socket Stutter. Cool-down: {}ms...", backoff_ms);
                         tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)).await;
@@ -411,7 +404,8 @@ pub extern "C" fn helix_engine_ignite_socket(
             println!("🚨 FFI Socket Ignition Failure: {}", e);
         }
     });
-}
+1
+} 
 
 #[no_mangle]
 pub extern "C" fn helix_engine_destroy(context_ptr: *mut HelixEngineContext) {
