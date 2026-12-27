@@ -182,15 +182,36 @@ impl HelixVascularEngine {
 
 // 5. THE LOW-LEVEL BINARY STREAM SIEVE (WITH BOUNDARY INTERACTION SECURITY)
 #[inline(always)]
-pub async fn run_complete_helix_sieve<R: io::AsyncReadExt + Unpin>(
+pub async fn run_complete_helix_sieve<R, W>(
     mut reader: R,
+    mut writer: W,
     active_ram_lanes: Arc<dashmap::DashMap<u32, crossbeam_channel::Sender<ShardParticle>>>,
     rom_ruleset: Arc<HashMap<u32, String>>,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    R: io::AsyncReadExt + Unpin,
+    W: io::AsyncWriteExt + Unpin + Send + 'static,
+{
+    const MAX_CELL_BUBBLE_SIZE: usize = 65536; // 64KB max capacity threshold
 
-    const MAX_CELL_BUBBLE_SIZE: usize = 65536; // 64KB max capacity threshold 
+    let (out_tx, out_rx) = crossbeam_channel::bounded::<ShardParticle>(1024);
+    let rt = tokio::runtime::Handle::current();
 
-    
+    // FULL-DUPLEX OUTBOUND TX_STRAND WORKER (STRT..STOP / RTRY FRAMING)
+    tokio::task::spawn_blocking(move || {
+        while let Ok(p) = out_rx.recv() {
+            let mut frame = Vec::with_capacity(20 + p.payload.len());
+            frame.extend_from_slice(b"STRT");
+            frame.extend_from_slice(&p.route_axis.to_be_bytes());
+            frame.extend_from_slice(&p.hash_signature.to_be_bytes());
+            frame.extend_from_slice(&p.payload);
+            frame.extend_from_slice(b"STOP");
+            if rt.block_on(writer.write_all(&frame)).is_err() {
+                break;
+            }
+        }
+    });
+
     let mut byte_window = Vec::with_capacity(MAX_CELL_BUBBLE_SIZE);
     let mut scratchpad = [0u8; 1024];
 
@@ -202,93 +223,110 @@ pub async fn run_complete_helix_sieve<R: io::AsyncReadExt + Unpin>(
         let bytes_read = reader.read(&mut scratchpad).await?;
         if bytes_read == 0 {
             println!("🔌 Stream endpoint disconnected naturally.");
-            break; 
+            break;
         }
 
         byte_window.extend_from_slice(&scratchpad[..bytes_read]);
+
+                // TWO-SIDED BOUNDARY GATE: Strip leading noise while preserving split "STRT" prefixes
+        if let Some(first_strt) = find_subsequence(&byte_window, STRT_MARKER) {
+            if first_strt > 0 {
+                byte_window.drain(0..first_strt);
+            }
+        } else if byte_window.len() >= 4 {
+            println!("⚠️ [BOUNDARY REJECT] Unframed ingress noise detected. Emitting RTRY.");
+            let _ = out_tx.try_send(ShardParticle {
+                hash_signature: 0,
+                route_axis: u32::MAX,
+                payload: b"RTRY".to_vec(),
+            });
+            let keep_from = byte_window.len().saturating_sub(3);
+            byte_window.drain(0..keep_from);
+            continue;
+        }
+
+        const MAX_PAYLOAD_PER_BUBBLE: usize = MAX_CELL_BUBBLE_SIZE - 20; // 65,516 bytes payload + 20B framing
 
         while let Some(strt_idx) = find_subsequence(&byte_window, STRT_MARKER) {
             let metadata_start = strt_idx + 4;
             let payload_start = metadata_start + 12;
 
             if byte_window.len() < payload_start {
-                break; 
+                break;
             }
 
-            // Scan for STOP exclusively downstream from payload start line
-            if let Some(relative_stop_idx) = find_subsequence(&byte_window[payload_start..], STOP_MARKER) {
-                let stop_idx = payload_start + relative_stop_idx;
+            let mut axis_bytes = [0u8; 4];
+            axis_bytes.copy_from_slice(&byte_window[metadata_start..(metadata_start + 4)]);
+            let extracted_axis = u32::from_be_bytes(axis_bytes);
 
-                let mut axis_bytes = [0u8; 4];
-                axis_bytes.copy_from_slice(&byte_window[metadata_start..(metadata_start + 4)]);
-                let extracted_axis = u32::from_be_bytes(axis_bytes);
+            let mut hash_bytes = [0u8; 8];
+            hash_bytes.copy_from_slice(&byte_window[(metadata_start + 4)..(metadata_start + 12)]);
+            let extracted_hash = u64::from_be_bytes(hash_bytes);
 
-                let mut hash_bytes = [0u8; 8];
-                hash_bytes.copy_from_slice(&byte_window[(metadata_start + 4)..(metadata_start + 12)]);
-                let extracted_hash = u64::from_be_bytes(hash_bytes);
+            // Check if STOP arrived within the current 64KB bubble window
+            let search_end = (payload_start + MAX_PAYLOAD_PER_BUBBLE + 4).min(byte_window.len());
+            let (pure_payload, drain_end, is_auto_slice) =
+                if let Some(relative_stop_idx) = find_subsequence(&byte_window[payload_start..search_end], STOP_MARKER) {
+                    let stop_idx = payload_start + relative_stop_idx;
+                    (
+                        byte_window[payload_start..stop_idx].to_vec(),
+                        stop_idx + 4,
+                        false,
+                    )
+                } else if byte_window.len() - payload_start >= MAX_PAYLOAD_PER_BUBBLE {
+                    // GHOST-FLAG AUTO-SLICE: Cut cleanly at 64KB cell ceiling and continue seamlessly
+                    let slice_end = payload_start + MAX_PAYLOAD_PER_BUBBLE;
+                    (
+                        byte_window[payload_start..slice_end].to_vec(),
+                        slice_end,
+                        true,
+                    )
+                } else {
+                    break;
+                };
 
-                let pure_payload = byte_window[payload_start..stop_idx].to_vec();
+            if rom_ruleset.contains_key(&extracted_axis) {
+                let particle = ShardParticle {
+                    hash_signature: extracted_hash,
+                    route_axis: extracted_axis,
+                    payload: pure_payload,
+                };
 
-                if rom_ruleset.contains_key(&extracted_axis) {
-                    let particle = ShardParticle {
-                        hash_signature: extracted_hash,
-                        route_axis: extracted_axis,
-                        payload: pure_payload,
-                    };
+                let send_result = if let Some(lane_guard) = active_ram_lanes.get(&extracted_axis) {
+                    let tx = lane_guard.clone();
+                    drop(lane_guard);
 
-                    // Attempt primary delivery down the RAM tracks
-                     // LOCK-FREE ATOMIC ROUTING CHANNEL
-                    // BOUNDED DASHMAP ATOMIC ROUTING CHANNEL
-					let send_result = if let Some(lane_guard) = active_ram_lanes.get(&extracted_axis) {
-                        // EXPLICIT CLONE: Clones the Crossbeam Sender handle out of the DashMap Ref guard
-                        // to grab direct, lock-free access without moving out of a borrowed reference
-                        let tx = lane_guard.clone();
- 
-                        
-                        // try_send returns instantly with an error if the queue hits 65536 elements
-                        match tx.try_send(particle.clone()) {
-                            Ok(_) => Ok(()),
-                            Err(crossbeam_channel::TrySendError::Full(p)) => {
-                                println!("🚨 BACKPRESSURE CRITICAL: Queue saturated on Axis {}. Vaporizing overflow packet.", extracted_axis);
-                                Err(mpsc::error::SendError(p))
-                            }
-                            Err(crossbeam_channel::TrySendError::Disconnected(p)) => {
-                                Err(mpsc::error::SendError(p))
-                            }
+                    match tx.try_send(particle.clone()) {
+                        Ok(_) => Ok(()),
+                        Err(crossbeam_channel::TrySendError::Full(p)) => {
+                            println!("🚨 BACKPRESSURE CRITICAL: Queue saturated on Axis {}. Forking lane.", extracted_axis);
+                            Err(mpsc::error::SendError(p))
                         }
-                    } else {
-                        Err(mpsc::error::SendError(particle.clone()))
-                    };
+                        Err(crossbeam_channel::TrySendError::Disconnected(p)) => {
+                            Err(mpsc::error::SendError(p))
+                        }
+                    }
+                } else {
+                    Err(mpsc::error::SendError(particle.clone()))
+                };
 
-                    // THE AUTONOMIC RE-TRANSCRIPTION FORK EXCEPTION HANDLER
-                    if let Err(mpsc::error::SendError(failed_particle)) = send_result {
-                        println!("⚠️ [ARTERY CLOT] Channel dropped on Axis {}. Forking bypass track...", extracted_axis);
-                        
-                    // CONCURRENT ENGINE EXCEPTION FORK
+                if let Err(mpsc::error::SendError(failed_particle)) = send_result {
+                    println!("⚠️ [ARTERY CLOT] Channel dropped on Axis {}. Forking bypass track...", extracted_axis);
                     let (new_tx, new_rx) = crossbeam_channel::bounded::<ShardParticle>(1024);
-                    
-                    // DashMap allows direct, thread-safe insertion without writing global locks
                     active_ram_lanes.insert(extracted_axis, new_tx);
 
-                    // Spawn the lock-free consumer track processing loop
-                    // Spawn the lock-free consumer track processing loop with Zero-Crash Panic Isolation
                     tokio::task::spawn_blocking(move || {
                         println!("🧬 [BYPASS ONLINE] Fresh RAM track initialized for Axis {}.", extracted_axis);
-                        
-                        // Enforce an absolute runtime catch boundary over the execution loop
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             while let Ok(cloned_particle) = new_rx.recv() {
                                 println!("💾 [BYPASS DELIVERY SUCCESS] Particle {:X} consumed safely.", cloned_particle.hash_signature);
                             }
                         }));
-
-                        // If the background thread collapses, catch the unwind natively without crashing the parent process
                         if result.is_err() {
                             println!("🚨 [THREAD ISOLATION ACTIVE] Thread panic detected on Axis {}. Context wiped safely.", extracted_axis);
                         }
                     });
 
-                    // Re-transcribe the particle instantly down the fresh lane via direct atomic lookup
                     if let Some(fresh_tx) = active_ram_lanes.get(&extracted_axis) {
                         let _ = fresh_tx.send(failed_particle);
                     }
@@ -296,23 +334,25 @@ pub async fn run_complete_helix_sieve<R: io::AsyncReadExt + Unpin>(
                     println!("⚡ [SHARD CAPTURED] Normal track delivery success. Axis: {}", extracted_axis);
                 }
 
-                    // BLOCK 2 OPTIMIZATION: ZERO-ALLOCATION TICK METRICS
-                    // Every successful delivery increments your hardware registers instantly
-                    unsafe {
-                        static TOTAL_SHARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                        TOTAL_SHARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-
-                // PRECISION SELF-PURGING: Vaporize data out of RAM immediately
-                byte_window.drain(0..(stop_idx + 4));
+                static TOTAL_SHARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                TOTAL_SHARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
-                if byte_window.len() - strt_idx > MAX_CELL_BUBBLE_SIZE {
-                    println!("⚠️ [VASCULAR FLOODING] Corrupt STRT block detected. Executing Dead Token Purge.");
-                    byte_window.drain(strt_idx..(strt_idx + 4));
-                    continue; 
-                }
-                break; 
+                println!("⚠️ [UNKNOWN AXIS] Axis {} not in ROM ruleset. Emitting RTRY.", extracted_axis);
+                let _ = out_tx.try_send(ShardParticle {
+                    hash_signature: extracted_hash,
+                    route_axis: u32::MAX,
+                    payload: b"RTRY".to_vec(),
+                });
+            }
+
+            // Drain processed bytes and re-pin ghost STRT+Axis+Hash header if mid-stream auto-sliced
+            byte_window.drain(0..drain_end);
+            if is_auto_slice {
+                let mut ghost_header = Vec::with_capacity(16);
+                ghost_header.extend_from_slice(STRT_MARKER);
+                ghost_header.extend_from_slice(&extracted_axis.to_be_bytes());
+                ghost_header.extend_from_slice(&extracted_hash.to_be_bytes());
+                byte_window.splice(0..0, ghost_header);                                   
             }
         }
     }
