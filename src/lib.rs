@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::io;
+use tokio::io::AsyncWriteExt;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_uint};
 use dashmap::DashMap;
@@ -86,33 +87,33 @@ impl HelixVascularEngine {
         }
     }
 
-    #[cfg(unix)] 
+    #[cfg(unix)]
     pub async fn ignite_socket_hub(&self, socket_path: &str) -> io::Result<()> {
         let _ = std::fs::remove_file(socket_path);
         let listener = UnixListener::bind(socket_path)?;
         println!("📡 Linux active on file socket: {}", socket_path);
-        
+
         let active_lanes_clone = Arc::clone(&self.active_ram_lanes);
         let rom_clone = Arc::clone(&self.rom_ruleset);
-        
+
         tokio::spawn(async move {
             let mut backoff_ms = 10;
             loop {
                 match listener.accept().await {
                     Ok((socket, _)) => {
-                        backoff_ms = 10; 
-                        let (rx_strand, _) = io::split(socket);
+                        backoff_ms = 10;
+                        let (rx_strand, tx_strand) = io::split(socket);
                         let active_lanes = Arc::clone(&active_lanes_clone);
                         let rom = Arc::clone(&rom_clone);
-                        
+
                         // BLOCK 1 OPTIMIZATION: ZERO-CRASH ASYNC ISOLATION
-                               tokio::spawn(async move {
-                            let _ = run_complete_helix_sieve(rx_strand, active_lanes, rom).await;
+                        tokio::spawn(async move {
+                            let _ = run_complete_helix_sieve(rx_strand, tx_strand, active_lanes, rom).await;
                         });
                     }
 
                     Err(e) => {
-                        println!("🚨 Linux File Socket Stutter. Cool-down: {}ms...", backoff_ms);
+                        println!("🚨 Linux File Socket Stutter ({}). Cool-down: {}ms...", e, backoff_ms);
                         tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)).await;
                         backoff_ms = std::cmp::min(backoff_ms * 2, 1000);
                     }
@@ -122,17 +123,18 @@ impl HelixVascularEngine {
         Ok(())
     }
 
-    #[cfg(windows)] 
+
+    #[cfg(windows)]
     pub async fn ignite_socket_hub(&self, pipe_path: &str) -> io::Result<()> {
         println!("📡 Idiomatic Windows Named Pipe Server Active: {}", pipe_path);
         let active_lanes_clone = Arc::clone(&self.active_ram_lanes);
         let rom_clone = Arc::clone(&self.rom_ruleset);
         let path = pipe_path.to_string();
-        
+
         tokio::spawn(async move {
             let mut is_first = true;
             let mut backoff_ms = 10;
-            
+
             let mut server = loop {
                 match ServerOptions::new().first_pipe_instance(is_first).create(&path) {
                     Ok(s) => {
@@ -140,7 +142,7 @@ impl HelixVascularEngine {
                         break s;
                     }
                     Err(e) => {
-                        println!("🚨 Base Pipe Initialization Stutter. Cool-down: {}ms...", backoff_ms);
+                        println!("🚨 Base Pipe Initialization Stutter ({}). Cool-down: {}ms...", e, backoff_ms);
                         tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)).await;
                         backoff_ms = std::cmp::min(backoff_ms * 2, 1000);
                     }
@@ -150,29 +152,33 @@ impl HelixVascularEngine {
             loop {
                 if server.connect().await.is_ok() {
                     let connected_client = server;
-                    backoff_ms = 10; 
+                    backoff_ms = 10;
 
                     server = loop {
-                        if let Ok(next) = ServerOptions::new().create(&path) { break next; }
+                        if let Ok(next) = ServerOptions::new().create(&path) {
+                            break next;
+                        }
+                        println!("🚨 Pipe Rebind Stutter. Cool-down: {}ms...", backoff_ms);
                         tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(1000);
                     };
 
                     let active_lanes = Arc::clone(&active_lanes_clone);
                     let rom = Arc::clone(&rom_clone);
+                    let (rx_strand, tx_strand) = io::split(connected_client);
 
-
-                    // 4. Pass the connected client to your high-speed processing sieve
+                    // 4. Pass the full-duplex dual strands to your high-speed processing sieve
                     tokio::spawn(async move {
-                        let _ = run_complete_helix_sieve(connected_client, active_lanes, rom).await;
+                        let _ = run_complete_helix_sieve(rx_strand, tx_strand, active_lanes, rom).await;
                     });
                 }
             }
+            #[allow(unreachable_code)]
             Ok::<_, io::Error>(())
         });
         Ok(())
     }
-}
+
 
 // 5. THE LOW-LEVEL BINARY STREAM SIEVE (WITH BOUNDARY INTERACTION SECURITY)
 #[inline(always)]
