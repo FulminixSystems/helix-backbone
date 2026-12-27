@@ -87,10 +87,36 @@ impl HelixVascularEngine {
         }
     }
 
+    async fn authenticate_connection<S>(stream: &mut S, expected_token: &[u8; 16]) -> bool
+where
+    S: io::AsyncReadExt + io::AsyncWriteExt + Unpin,
+{
+    let mut handshake = [0u8; 24];
+    let valid = match tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        stream.read_exact(&mut handshake),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {
+            &handshake[0..4] == b"AUTH"
+                && &handshake[4..20] == expected_token
+                && &handshake[20..24] == b"STOP"
+        }
+        _ => false,
+    };
+
+    if valid {
+        stream.write_all(b"AUTH_OK_READY_TO_STREAM!").await.is_ok()
+    } else {
+        false
+    }
+}
     #[cfg(unix)]
     pub async fn ignite_socket_hub(&self, socket_path: &str) -> io::Result<()> {
         let _ = std::fs::remove_file(socket_path);
         let listener = UnixListener::bind(socket_path)?;
+        let token = self.session_token;
         println!("📡 Linux active on file socket: {}", socket_path);
 
         let active_lanes_clone = Arc::clone(&self.active_ram_lanes);
@@ -100,8 +126,14 @@ impl HelixVascularEngine {
             let mut backoff_ms = 10;
             loop {
                 match listener.accept().await {
-                    Ok((socket, _)) => {
+                    Ok((mut socket, _)) => {
                         backoff_ms = 10;
+
+                        if !authenticate_connection(&mut socket, &token).await {
+                            println!("🚨 [AUTH REJECT] Unauthorized Unix socket client dropped at handshake.");
+                            continue;
+                        }
+
                         let (rx_strand, tx_strand) = io::split(socket);
                         let active_lanes = Arc::clone(&active_lanes_clone);
                         let rom = Arc::clone(&rom_clone);
@@ -124,11 +156,13 @@ impl HelixVascularEngine {
     }
 
 
+
     #[cfg(windows)]
     pub async fn ignite_socket_hub(&self, pipe_path: &str) -> io::Result<()> {
         println!("📡 Idiomatic Windows Named Pipe Server Active: {}", pipe_path);
         let active_lanes_clone = Arc::clone(&self.active_ram_lanes);
         let rom_clone = Arc::clone(&self.rom_ruleset);
+        let token = self.session_token;
         let path = pipe_path.to_string();
 
         tokio::spawn(async move {
@@ -151,7 +185,7 @@ impl HelixVascularEngine {
 
             loop {
                 if server.connect().await.is_ok() {
-                    let connected_client = server;
+                    let mut connected_client = server;
                     backoff_ms = 10;
 
                     server = loop {
@@ -162,6 +196,11 @@ impl HelixVascularEngine {
                         tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(1000);
                     };
+
+                    if !authenticate_connection(&mut connected_client, &token).await {
+                        println!("🚨 [AUTH REJECT] Unauthorized Windows pipe client dropped at handshake.");
+                        continue;
+                    }
 
                     let active_lanes = Arc::clone(&active_lanes_clone);
                     let rom = Arc::clone(&rom_clone);
@@ -178,6 +217,7 @@ impl HelixVascularEngine {
         });
         Ok(())
     }
+
 
 
 // 5. THE LOW-LEVEL BINARY STREAM SIEVE (WITH BOUNDARY INTERACTION SECURITY)
