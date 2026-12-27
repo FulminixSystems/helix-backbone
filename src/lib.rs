@@ -30,15 +30,15 @@ const MASTER_VERIFICATION_VECTOR: [u8; 32] = [
     0x32, 0x30, 0x32, 0x36, 0x5f, 0x58, 0x39, 0x5f
 ];
 
-#[repr(C, packed)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 pub struct OptimizedHelixShard {
     pub start_marker: [u8; 4],
-    pub axis_id: u32,         
-    pub secure_hash: u64,     
-    pub payload_len: u32,     
+    pub axis_id: u32,
+    pub secure_hash: u64,
+    pub payload_len: u32,
 }
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 // NATIVE HIGH-VELOCITY ENTERPRISE OBSERVABILITY METRICS
 pub struct HelixMetricsTracker {
@@ -46,18 +46,6 @@ pub struct HelixMetricsTracker {
     pub total_bytes_ingested: AtomicU64,
     pub active_error_forks: AtomicU64,
 }
-
-// FORCE COMPLETE CRYPTOGRAPHIC ZEROIZATION ON DROPPING PARTICLES
-impl Drop for ShardParticle {
-    fn drop(&mut self) {
-        unsafe {
-            // Overwrites raw memory addresses back to absolute zero bytes 
-            // to completely insulate sensitive data from cold-boot memory memory attacks
-            std::ptr::write_bytes(self.payload.as_mut_ptr(), 0, self.payload.len());
-        }
-    }
-}
-
 
 // 3. THE LIVING DATA PARTICLE
 #[derive(Debug, Clone, PartialEq)]
@@ -67,27 +55,45 @@ pub struct ShardParticle {
     pub payload: Vec<u8>,
 }
 
-// 4. THE AUTONOMIC ROUTING TRACK ENGINE
-pub struct HelixVascularEngine {
-    pub rom_ruleset: Arc<HashMap<u32, String>>,
-    pub active_ram_lanes: Arc<DashMap<u32, crossbeam_channel::Sender<ShardParticle>>>,
-
-}
-
-impl HelixVascularEngine {
-    pub fn new() -> Self {
-        let mut fixed_rom = HashMap::new();
-        fixed_rom.insert(0, "ORCHESTRATOR_7B_AXIS".to_string());
-        fixed_rom.insert(1, "CYTOPLASM_1_5B_AXIS".to_string());
-        fixed_rom.insert(2, "AST_VALIDATOR_AXIS".to_string());
-
-        Self {
-            rom_ruleset: Arc::new(fixed_rom),
-            active_ram_lanes: Arc::new(DashMap::new()),
+// FORCE COMPLETE CRYPTOGRAPHIC ZEROIZATION ON DROPPING PARTICLES
+impl Drop for ShardParticle {
+    fn drop(&mut self) {
+        unsafe {
+            // Overwrites raw memory addresses back to absolute zero bytes
+            // to completely insulate sensitive data from cold-boot memory attacks
+            std::ptr::write_bytes(self.payload.as_mut_ptr(), 0, self.payload.len());
         }
     }
+}
 
-    async fn authenticate_connection<S>(stream: &mut S, expected_token: &[u8; 16]) -> bool
+/// Generates a 16-byte session credential in RAM without external crate dependencies.
+fn mint_session_token() -> [u8; 16] {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    let addr = (&nanos as *const u128) as u128;
+    let mixed = nanos ^ (pid << 64) ^ addr.rotate_left(17) ^ 0x8F4A_29DB_41B2_7E0D_u128;
+    mixed.to_be_bytes()
+}
+
+/// Copies the active 16-byte session token from `HelixEngineContext` into `out_token_16b`.
+/// Returns 0 on success, -1 if `ctx` or `out_token_16b` is null.
+#[no_mangle]
+pub unsafe extern "C" fn helix_engine_get_session_token(
+    ctx: *const HelixEngineContext,
+    out_token_16b: *mut u8,
+) -> i32 {
+    if ctx.is_null() || out_token_16b.is_null() {
+        return -1;
+    }
+    let engine = &*ctx;
+    std::ptr::copy_nonoverlapping(engine.session_token.as_ptr(), out_token_16b, 16);
+    0
+}
+
+async fn authenticate_connection<S>(stream: &mut S, expected_token: &[u8; 16]) -> bool
 where
     S: io::AsyncReadExt + io::AsyncWriteExt + Unpin,
 {
@@ -112,6 +118,28 @@ where
         false
     }
 }
+
+// 4. THE AUTONOMIC ROUTING TRACK ENGINE
+pub struct HelixVascularEngine {
+    pub rom_ruleset: Arc<HashMap<u32, String>>,
+    pub active_ram_lanes: Arc<DashMap<u32, crossbeam_channel::Sender<ShardParticle>>>,
+    pub session_token: [u8; 16],
+}
+
+impl HelixVascularEngine {
+    pub fn new() -> Self {
+        let mut fixed_rom = HashMap::new();
+        fixed_rom.insert(0, "ORCHESTRATOR_7B_AXIS".to_string());
+        fixed_rom.insert(1, "CYTOPLASM_1_5B_AXIS".to_string());
+        fixed_rom.insert(2, "AST_VALIDATOR_AXIS".to_string());
+
+        Self {
+            rom_ruleset: Arc::new(fixed_rom),
+            active_ram_lanes: Arc::new(DashMap::new()),
+            session_token: mint_session_token(),
+        }
+    }
+    
     #[cfg(unix)]
     pub async fn ignite_socket_hub(&self, socket_path: &str) -> io::Result<()> {
         let _ = std::fs::remove_file(socket_path);
@@ -496,11 +524,15 @@ pub extern "C" fn helix_engine_ignite_socket(
 #[no_mangle]
 pub extern "C" fn helix_engine_destroy(context_ptr: *mut HelixEngineContext) {
     if !context_ptr.is_null() {
-
-        unsafe { let _ = Box::from_raw(context_ptr); };
+        unsafe {
+            let mut boxed_ctx = Box::from_raw(context_ptr);
+            boxed_ctx.session_token.fill(0);
+            drop(boxed_ctx);
+        }
         println!("🧹 Helix Stature DLL Context successfully destroyed and freed from system RAM.");
     }
 }
+
 
 // THE STRUCTURAL MATHEMATICAL CHECK
 fn run_local_mac_check(hardware: &str, license: &str, vector: &[u8; 32]) -> bool {
